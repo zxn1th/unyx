@@ -1,0 +1,37 @@
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const ts = require('typescript');
+const vm = require('node:vm');
+const vmGlobals = require('./vm-globals.cjs');
+const requests = [];
+const voice = { stop() {}, beginSpeech() { return { push() {}, cancel() {}, end: async () => {} }; } };
+const exports_ = {};
+const create = initializer => {
+  let state;
+  const set = patch => { state = { ...state, ...(typeof patch === 'function' ? patch(state) : patch) }; };
+  const get = () => state;
+  state = initializer(set, get);
+  const store = fn => fn(state);
+  store.getState = get; store.setState = set;
+  return store;
+};
+const code = ts.transpileModule(fs.readFileSync('src/lib/store.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS, target: ts.ScriptTarget.ES2020 } }).outputText;
+vm.runInNewContext(code, { ...vmGlobals, exports: exports_, require: n => n === 'zustand' ? { create } : { getVoice: () => voice }, fetch: (url, init) => new Promise((resolve, reject) => requests.push({ url, init, resolve, reject })) });
+const { useZ, stopTurn } = exports_;
+(async () => {
+  const first = useZ.getState().sendMessage('first');
+  const second = useZ.getState().sendMessage('second');
+  assert.equal(requests[0].init.signal.aborted, true);
+  requests[0].reject(new Error('aborted'));
+  await first;
+  assert.equal(useZ.getState().thinking, true, 'Old cleanup cannot clear newer request');
+  stopTurn();
+  assert.equal(requests[1].init.signal.aborted, true, 'New request stays cancellable after old cleanup');
+  requests[1].reject(new Error('aborted'));
+  await second;
+  const third = useZ.getState().sendMessage('create a task');
+  requests[2].reject(new Error('connection lost after server accepted request'));
+  await third;
+  assert.equal(requests.length, 3, 'Transport failure must not replay side effects through buffered endpoint');
+  console.log('Passed overlapping-turn cancellation and no-replay tests.');
+})().catch(e => { console.error(e); process.exitCode = 1; });

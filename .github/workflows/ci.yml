@@ -1,0 +1,94 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: unyx_ci
+          POSTGRES_DB: unyx_ci
+          # Ephemeral, runner-local CI service only; never used for a real deployment.
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U unyx_ci -d unyx_ci"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 5
+
+    env:
+      DATABASE_URL: postgresql://unyx_ci@127.0.0.1:5432/unyx_ci
+      UNYX_SMOKE_BASE_URL: http://127.0.0.1:3000
+      UNYX_SMOKE_ALLOW_MUTATIONS: "1"
+
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Type check
+        run: npm run typecheck
+
+      - name: Lint
+        run: npm run lint
+
+      - name: Sandboxed test suites
+        run: npm test
+
+      - name: Build
+        run: npm run build
+
+      - name: Validate migration files
+        run: npm run db:check
+
+      - name: Apply migrations to a fresh database
+        run: npm run db:migrate
+
+      - name: Start app for smoke test
+        run: |
+          npm run start > "$RUNNER_TEMP/unyx-ci-server.log" 2>&1 &
+          echo $! > "$RUNNER_TEMP/unyx-ci-server.pid"
+          for i in $(seq 1 40); do
+            if curl --fail --silent http://127.0.0.1:3000/api/health > /dev/null; then
+              echo "App is ready"
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "App did not become ready; log follows:"
+          cat "$RUNNER_TEMP/unyx-ci-server.log"
+          exit 1
+
+      - name: HTTP smoke test (disposable DB)
+        run: node scripts/ci-smoke.cjs
+
+      - name: Read-only database verification
+        run: npm run db:verify
+
+      - name: Stop app
+        if: always()
+        run: |
+          if [ -f "$RUNNER_TEMP/unyx-ci-server.pid" ]; then
+            kill "$(cat "$RUNNER_TEMP/unyx-ci-server.pid")" 2>/dev/null || true
+          fi
+
+      - name: Production dependency audit
+        run: npm audit --omit=dev --audit-level=moderate
